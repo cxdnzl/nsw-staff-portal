@@ -35,6 +35,7 @@ body.light-theme .toast{background:#fff;border-color:#cbd6e4;color:#172235}
 </head>
 <body>
 <div id="app"></div>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
 <script>
 const KEY='nsw_staff_portal_demo_v1';
 const defaultState={accounts:[],staffMembers:[],areas:['General Staff','IA','Leadership','Quota'],roles:['Admin','Editor','Viewer','IA','Leadership','Quota'],areaRoles:{'General Staff':'Viewer','IA':'IA','Leadership':'Leadership','Quota':'Quota'},pages:[
@@ -167,9 +168,108 @@ function installContextEditor(){
  },true);
 }
 
+
+/* Supabase shared authentication and shared portal data */
+const SUPABASE_URL='https://hlcdchuyazanltnykcfb.supabase.co';
+const SUPABASE_PUBLISHABLE_KEY='sb_publishable_hRsYRQTY14DuccXwyt_EUQ_7WpihRo3';
+const sb=window.supabase.createClient(SUPABASE_URL,SUPABASE_PUBLISHABLE_KEY);
+let savingRemote=false;
+function sharedPayload(){
+ const {accounts,current,...data}=state;
+ return data;
+}
+async function save(){
+ try{
+  localStorage.setItem(KEY,JSON.stringify({theme:state.theme,uiSounds:state.uiSounds,reducedMotion:state.reducedMotion}));
+  if(!sb.auth||!state.current||savingRemote)return;
+  savingRemote=true;
+  const {error}=await sb.from('portal_state').update({data:sharedPayload(),updated_at:new Date().toISOString()}).eq('id',true);
+  if(error)throw error;
+ }catch(e){console.error('Portal save failed:',e);if(!window.__saveErrorShown){window.__saveErrorShown=true;toast('Could not sync changes. Check your connection or permissions.')}}finally{savingRemote=false}
+}
+async function loadSharedPortal(){
+ const {data,error}=await sb.from('portal_state').select('data').eq('id',true).single();
+ if(error)throw error;
+ const saved=data?.data||{};
+ state={...defaultState,...saved,accounts:[],current:null,roles:saved.roles||defaultState.roles,areaRoles:{...defaultState.areaRoles,...(saved.areaRoles||{})}};
+ const prefs=JSON.parse(localStorage.getItem(KEY)||'{}');
+ state.theme=prefs.theme||state.theme;state.uiSounds=prefs.uiSounds??state.uiSounds;state.reducedMotion=prefs.reducedMotion??state.reducedMotion;
+}
+async function refreshProfiles(){
+ const {data,error}=await sb.from('profiles').select('id,email,role,roles,areas,status,created_at');
+ if(error)throw error;
+ state.accounts=(data||[]).map(p=>({...p,roles:p.roles||[p.role||'Viewer'],areas:p.areas||['General Staff'],status:p.status==='Active'?'Approved':p.status}));
+}
+async function finishSupabaseLogin(user){
+ const {data:profile,error}=await sb.from('profiles').select('*').eq('id',user.id).single();
+ if(error||!profile){alert('Your staff profile could not be loaded. Please contact the portal administrator.');await sb.auth.signOut();return}
+ if(profile.status==='Pending'){alert('Your account is waiting for administrator approval.');await sb.auth.signOut();return}
+ if(profile.status==='Rejected'){alert('This account was not approved. Please contact an administrator.');await sb.auth.signOut();return}
+ await loadSharedPortal();
+ state.current=user.id;
+ await refreshProfiles();
+ render();
+}
+renderAuth=function(){
+ const creating=authMode==='create', remembered=localStorage.getItem('nsw_staff_portal_remember_email')||'';
+ document.getElementById('app').innerHTML=`<div class="auth"><div class="authbox"><div class="brand"><div class="crest">NSW</div><div><b>${esc(state.portalName)}</b><small class="muted">STAFF ACCESS PORTAL</small></div></div><div class="notice">Shared staff portal. Accounts and portal content are securely stored online.</div><h2>${creating?'Create your account':'Welcome back'}</h2><p class="muted small">${creating?'Register for access to the NSW Roleplay staff portal.':'Sign in to access your NSW Roleplay staff workspace.'}</p><label>Email address</label><input id="email" type="email" autocomplete="username" placeholder="name@example.com" value="${esc(remembered)}"><label>Password</label><input id="password" type="password" autocomplete="${creating?'new-password':'current-password'}" placeholder="${creating?'Create a password (at least 6 characters)':'Enter password'}" onkeydown="if(event.key==='Enter')${creating?'registerAccount()':'login()'}">${creating?'<label>Confirm password</label><input id="confirmPassword" type="password" autocomplete="new-password" placeholder="Re-enter your password" onkeydown="if(event.key===\'Enter\')registerAccount()">':''}<div class="rememberrow"><input id="rememberEmail" type="checkbox" ${remembered?'checked':''}><label for="rememberEmail" style="margin:0">Remember my email on this device</label></div><button style="width:100%;margin-top:18px" onclick="${creating?'registerAccount()':'login()'}">${creating?'Create account':'Sign in'} <span aria-hidden="true">→</span></button><div class="auth-switch"><span class="muted small">${creating?'Already have an account?':'New to the portal?'}</span> <button class="auth-link" onclick="setAuthMode('${creating?'login':'create'}')">${creating?'Sign in':'Create an account'}</button></div><p class="small muted" style="margin-top:13px">New accounts are assigned Viewer access and require administrator approval. The first registered account becomes the administrator.</p></div></div>`;
+};
+registerAccount=async function(){
+ const email=document.getElementById('email').value.trim().toLowerCase(),pw=document.getElementById('password').value,confirm=document.getElementById('confirmPassword').value;
+ if(!email||!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)){alert('Enter a valid email address.');return}
+ if(pw.length<8){alert('Use a password with at least 8 characters.');return}
+ if(pw!==confirm){alert('Your passwords do not match.');return}
+ rememberLogin(email);
+ const {data,error}=await sb.auth.signUp({email,password:pw});
+ if(error){alert(error.message);return}
+ if(data.session&&data.user){await finishSupabaseLogin(data.user);return}
+ document.getElementById('app').innerHTML='<div class="auth"><div class="authbox"><h2>Check your email</h2><p class="muted">Supabase may require email confirmation before you can sign in. Confirm your email, then return here to sign in.</p><button onclick="setAuthMode(\'login\')">Back to sign in</button></div></div>';
+};
+createFirst=registerAccount;
+login=async function(){
+ const email=document.getElementById('email').value.trim().toLowerCase(),pw=document.getElementById('password').value;
+ rememberLogin(email);
+ const {data,error}=await sb.auth.signInWithPassword({email,password:pw});
+ if(error){alert(error.message);return}
+ await finishSupabaseLogin(data.user);
+};
+logout=async function(){await sb.auth.signOut();state.current=null;state.accounts=[];renderAuth()};
+setSignedIn=function(id){state.current=id;render()};
+async function updateProfile(id,changes){
+ const {error}=await sb.from('profiles').update(changes).eq('id',id);
+ if(error){alert('Could not update account: '+error.message);return false}
+ await refreshProfiles();return true;
+}
+approveAccount=async function(id){if(!isAdmin())return alert('Administrator access required.');if(await updateProfile(id,{status:'Active'})){toast('Account approved');go('Settings')}};
+rejectAccount=async function(id){if(!isAdmin())return alert('Administrator access required.');if(!confirm('Reject this account registration?'))return;if(await updateProfile(id,{status:'Rejected'})){toast('Account rejected');go('Settings')}};
+toggleRole=async function(id,r,on){
+ if(!isAdmin())return;const a=state.accounts.find(x=>x.id===id);if(!a)return;
+ const roles=accountRoles(a).filter(x=>x!==r);if(on)roles.push(r);
+ const nextRole=roles.includes('Admin')?'Admin':(roles.includes(a.role)?a.role:(roles[0]||'Viewer'));
+ const areas=nextRole==='Admin'?[...state.areas]:(a.areas||['General Staff']);
+ if(await updateProfile(id,{roles,role:nextRole,areas}))render();
+};
+toggleAccess=async function(id,area,on){
+ if(!isAdmin())return;const a=state.accounts.find(x=>x.id===id);if(!a)return;
+ const areas=(a.areas||[]).filter(x=>x!==area);if(on)areas.push(area);
+ if(await updateProfile(id,{areas}))render();
+};
+addAccount=function(){alert('Staff must create their own account using “Create an account”. You can then approve them here.')};
+async function bootSupabase(){
+ try{
+  const {data:{session}}=await sb.auth.getSession();
+  if(session?.user){await finishSupabaseLogin(session.user);return}
+  renderAuth();
+  sb.auth.onAuthStateChange(async(event,session)=>{
+   if(event==='SIGNED_IN'&&session?.user&&!state.current)await finishSupabaseLogin(session.user);
+   if(event==='SIGNED_OUT'){state.current=null;state.accounts=[];renderAuth()}
+  });
+ }catch(e){console.error(e);document.getElementById('app').innerHTML='<div class="auth"><div class="authbox"><h2>Portal connection issue</h2><p class="muted">Could not connect to the shared database. Check the Supabase project URL, publishable key, and database policies.</p><button onclick="location.reload()">Try again</button></div></div>'}
+}
+
 installContextEditor();
 const originalRender=render;
 render=function(){originalRender();applyContentEdits()};
-render();
+bootSupabase();
 </script>
 </body></html>
